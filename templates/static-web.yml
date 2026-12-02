@@ -1,0 +1,86 @@
+name: HACE Static Web CI
+run-name: HACE CI ${{ github.sha }} push
+on:
+  push:
+    branches: [main, 'hace/code/**']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.created == false && github.event.deleted == false
+    name: Verify ${{ github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify revision
+        env:
+          CANDIDATE: ${{ github.sha }}
+        run: '[[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] && [[ "$(git rev-parse HEAD)" == "$CANDIDATE" ]]'
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Build
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { lstatSync } = require('node:fs');
+          const source = /^(?:(?:src|public|assets)\/(?:[A-Za-z0-9_-]+\/)*)?[A-Za-z0-9_-]+\.(?:html|css|js|mjs)$/;
+          const tests = /^tests\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.test)?\.(?:js|mjs)$/;
+          const entryPoints = new Set(['index.html', 'public/index.html', 'src/index.html']);
+          let hasEntryPoint = false;
+          for (const row of execFileSync('git', ['ls-files', '--stage', '-z'], { encoding: 'utf8' }).split('\0')) {
+            if (!row) continue;
+            const tab = row.indexOf('\t');
+            const path = row.slice(tab + 1);
+            if (!source.test(path) && !tests.test(path)) continue;
+            if (!/^100644 [0-9a-f]{40} 0$/.test(row.slice(0, tab)) || !lstatSync(path).isFile()) {
+              throw new Error('Expected a regular static source file: ' + path);
+            }
+            if (entryPoints.has(path)) hasEntryPoint = true;
+            if (/\.m?js$/.test(path)) execFileSync(process.execPath, ['--check', './' + path], { stdio: 'inherit' });
+          }
+          if (!hasEntryPoint) throw new Error('No tracked static index.html in the repository root, public/ or src/.');
+          NODE
+      - name: Test
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { resolve } = require('node:path');
+          const { run } = require('node:test');
+          const testName = /^tests\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.test\.(?:js|mjs)$/;
+          const files = execFileSync('git', ['ls-files', '-z', '--', 'tests/'], { encoding: 'utf8' })
+            .split('\0').filter((path) => testName.test(path)).map((path) => resolve(path));
+          async function verify() {
+            if (!files.length) throw new Error('No tracked static test files.');
+            let passed = 0;
+            let success = false;
+            for await (const { type, data } of run({ files, isolation: 'process', execArgv: [] })) {
+              if (type === 'test:summary') {
+                if (data.file === undefined) success = data.success;
+                // An empty file can pass as a runner wrapper, with no child summary.
+                if (data.entryFile === data.file && files.includes(data.file)) {
+                  passed += data.counts.passed;
+                  console.log(JSON.stringify({ file: data.file, ...data.counts }));
+                }
+              } else if (type === 'test:pass' || type === 'test:fail') {
+                console.log(JSON.stringify({
+                  result: type, name: data.name.slice(0, 256), file: data.file,
+                  skipped: !!data.skip, todo: !!data.todo,
+                }));
+              }
+            }
+            if (!success || !passed) throw new Error('Static tests failed or no test case passed.');
+            console.log('Passed static test cases: ' + passed);
+          }
+          verify().catch((error) => {
+            console.error(error.message);
+            process.exitCode = 1;
+          });
+          NODE
